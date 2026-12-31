@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+PIDFILE="$RUNTIME_DIR/hypr-study-lock.pid"
+STATEFILE="$RUNTIME_DIR/hypr-study-lock.state"
+
+notify() {
+    command -v notify-send >/dev/null 2>&1 || return 0
+    notify-send -t "$1" -h string:x-canonical-private-synchronous:hypr-study-lock "$2" "$3" || true
+}
+
+list_touchpads() {
+    command -v hyprctl >/dev/null 2>&1 || return 0
+    command -v jq >/dev/null 2>&1 || return 0
+    hyprctl devices -j 2>/dev/null | jq -r '
+        (.mice // [])[]
+        | select((.name // "" | ascii_downcase | test("touchpad|trackpad|synaptics|elan|asuf|bcm5974")) or (.isTouchpad == true))
+        | .name
+    ' | sort -u
+}
+
+set_touchpads() {
+    local enabled="$1"
+    local dev
+    while IFS= read -r dev; do
+        [[ -n "$dev" ]] || continue
+        hyprctl keyword "device[$dev]:enabled" "$enabled" >/dev/null 2>&1 || true
+    done < <(list_touchpads)
+}
+
+start_inhibit() {
+    if [[ -f "$PIDFILE" ]]; then
+        local pid
+        pid=$(cat "$PIDFILE" 2>/dev/null || true)
+        if [[ -n "$pid" && "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+            return 0
+        fi
+        rm -f "$PIDFILE"
+    fi
+
+    if command -v systemd-inhibit >/dev/null 2>&1; then
+        setsid systemd-inhibit \
+            --what=handle-power-key \
+            --who="hypr-study-lock" \
+            --why="Keyboard and touchpad lock active" \
+            --mode=block \
+            sleep infinity </dev/null >/dev/null 2>&1 &
+        echo $! > "$PIDFILE"
+    fi
+}
+
+stop_inhibit() {
+    if [[ -f "$PIDFILE" ]]; then
+        local pid
+        pid=$(cat "$PIDFILE" 2>/dev/null || true)
+        if [[ -n "$pid" && "$pid" =~ ^[0-9]+$ ]]; then
+            kill -- "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
+        fi
+        rm -f "$PIDFILE"
+    fi
+    pkill -u "$(id -u)" -f "systemd-inhibit.*--who=hypr-study-lock" 2>/dev/null || true
+}
+
+lock_on() {
+    [[ -f "$STATEFILE" ]] && return 0
+    : > "$STATEFILE"
+    set_touchpads false
+    start_inhibit
+    if command -v playerctl >/dev/null 2>&1; then
+        playerctl pause >/dev/null 2>&1 || true
+    fi
+    hyprctl dispatch submap input_lock >/dev/null 2>&1 || true
+    notify 3000 "Режим тетради" "Клавиатура, тачпад и кнопка питания заблокированы\n«-» - пауза/плей | Super + ~ + Esc - снять"
+}
+
+lock_off() {
+    rm -f "$STATEFILE"
+    stop_inhibit
+    set_touchpads true
+    hyprctl dispatch submap reset >/dev/null 2>&1 || true
+    notify 2000 "Режим тетради" "Ввод разблокирован"
+}
+
+case "${1:-toggle}" in
+    on)
+        lock_on
+        ;;
+    off)
+        lock_off
+        ;;
+    toggle)
+        if [[ -f "$STATEFILE" ]]; then
+            lock_off
+        else
+            lock_on
+        fi
+        ;;
+    status)
+        if [[ -f "$STATEFILE" ]]; then
+            echo "locked"
+        else
+            echo "unlocked"
+        fi
+        ;;
+    *)
+        echo "Usage: $0 {on|off|toggle|status}" >&2
+        exit 1
+        ;;
+esac
